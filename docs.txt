@@ -1,0 +1,792 @@
+No, you cannot dynamically update environment.prod.ts from a CMS at runtime because Angular compiles environment files directly into static JavaScript bundles during the build process. [1] (https://medium.com/@iamprovidence/configurations-in-angular-environment-files-runtime-config-and-more-9a671e59aa57), [2] (https://medium.com/@ggrokz/angular-environments-api-handling-complete-guide-8ba0419c9194)
+Once your app is built and deployed, environment.prod.ts is hardcoded and cannot be modified without rebuilding and redeploying the application. [1] (https://medium.com/@iamprovidence/configurations-in-angular-environment-files-runtime-config-and-more-9a671e59aa57)
+To let a CMS control your API version dynamically, you need to fetch the configuration at runtime instead.
+
+How to Dynamically Set the API Version via CMS
+
+• Set a fallback in environment.prod.ts. Keep a default API version in your environment file in case the CMS is unreachable when the app loads.
+• Fetch the version on startup using APP_INITIALIZER. Use Angular's APP_INITIALIZER (or provideAppInitializer in newer versions) to call your CMS endpoint before the application finishes bootstrapping.
+• Store the version in a configuration service. Save the fetched API version in a singleton Angular service so it is accessible throughout the app.
+• Inject the version via an HTTP Interceptor. Create an HttpInterceptor that reads the current API version from your configuration service and automatically appends or replaces the version segment in outgoing API requests.
+
+Build-Time vs. Runtime Configuration
+
+
+Approach	How It Works	CMS Updates Without Redeploying?	Best For
+environment.prod.ts	Baked into the static JS bundle during ng build.	No (requires a new CI/CD build).	Static base URLs, build flags, and fallback defaults.
+Runtime CMS Fetch	Loaded asynchronously via HTTP before app initialization.	Yes (takes effect on page reload).	Feature flags, dynamic API versions, and remote toggles.
+
+If you'd like code examples, let me know:
+• Your Angular version (e.g., Angular 17, 18, or 19+)
+• How your API version is formatted (URL path like /v1/, custom header, or query parameter)
+I can write the exact APP_INITIALIZER and interceptor setup for you.
+
+
+
+
+1. Environment File (src/environments/environment.prod.ts)
+Keep your base API URL, CMS config URL, and a fallback version in case the CMS is unreachable during startup.
+
+export const environment = {
+  production: true,
+  apiBaseUrl: 'https://api.example.com',
+  cmsConfigUrl: 'https://your-cms.com',
+  defaultApiVersion: 'v1'
+};
+
+
+
+2. Configuration Service (src/app/core/config.service.ts)
+
+This service fetches the version from your CMS at startup using HttpBackend (which bypasses interceptors so the CMS call itself doesn't get rewritten) and stores the version in a signal.
+
+import { Injectable, inject, signal } from '@angular/core';
+import { HttpBackend, HttpClient } from '@angular/common/http';
+import { firstValueFrom, catchError, of } from 'rxjs';
+import { environment } from '../../environments/environment';
+
+interface CmsConfigResponse {
+  apiVersion: string;
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class ConfigService {
+  // Using HttpBackend bypasses our version interceptor for the CMS call itself
+  private http = new HttpClient(inject(HttpBackend));
+
+  // Signal holding the active API version (defaults to environment fallback)
+  readonly apiVersion = signal<string>(environment.defaultApiVersion);
+
+  loadConfig(): Promise<void> {
+    return firstValueFrom(
+      this.http.get<CmsConfigResponse>(environment.cmsConfigUrl).pipe(
+        catchError((error) => {
+          console.warn('CMS config failed to load, using default version:', error);
+          return of({ apiVersion: environment.defaultApiVersion });
+        })
+      )
+    ).then((config) => {
+      if (config?.apiVersion) {
+        this.apiVersion.set(config.apiVersion);
+      }
+    });
+  }
+}
+
+
+
+
+3. API Version Interceptor (src/app/core/api-version.interceptor.ts)
+
+This functional interceptor intercepts outgoing calls aimed at your API base URL and inserts the active version segment (someurl/v2/...).
+import { HttpInterceptorFn } from '@angular/common/http';
+import { inject } from '@angular/core';
+import { ConfigService } from './config.service';
+import { environment } from '../../environments/environment';
+
+export const apiVersionInterceptor: HttpInterceptorFn = (req, next) => {
+  const configService = inject(ConfigService);
+
+  // Only modify requests targeting your backend API
+  if (req.url.startsWith(environment.apiBaseUrl)) {
+    const version = configService.apiVersion();
+    const baseUrl = environment.apiBaseUrl.replace(/\/$/, '');
+    const endpointPath = req.url.slice(baseUrl.length).replace(/^\//, '');
+
+    // Rebuilds URL as: https://example.com
+    const versionedUrl = `${baseUrl}/${version}/${endpointPath}`;
+
+    const versionedReq = req.clone({ url: versionedUrl });
+    return next(versionedReq);
+  }
+
+  return next(req);
+};
+
+
+4. Standalone App Configuration (src/app/app.config.ts)
+
+Register provideAppInitializer and withInterceptors in your standalone application config.
+
+import { ApplicationConfig, inject, provideAppInitializer } from '@angular/core';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
+import { routes } from './app.routes';
+import { ConfigService } from './core/config.service';
+import { apiVersionInterceptor } from './core/api-version.interceptor';
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideRouter(routes),
+    provideHttpClient(
+      withInterceptors([apiVersionInterceptor])
+    ),
+    provideAppInitializer(() => {
+      const configService = inject(ConfigService);
+      return configService.loadConfig();
+    })
+  ]
+};
+
+
+
+5. Example Usage in Any Feature Service (src/app/features/user.service.ts)
+
+Your components and services don't hardcode any version—they just call apiBaseUrl/users.
+import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { environment } from '../../environments/environment';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class UserService {
+  private http = inject(HttpClient);
+
+  getUsers() {
+    // Outgoing request starts as: https://example.com
+    // Interceptor converts it to: https://example.com
+    return this.http.get(`${environment.apiBaseUrl}/users`);
+  }
+}
+
+
+
+
+
+src/
+├── environments/
+│   └── environment.prod.ts
+└── app/
+    ├── core/
+    │   ├── config.service.ts
+    │   ├── api-version.interceptor.ts
+    │   └── mock-backend.interceptor.ts   <-- Simulates CMS & API endpoints
+    ├── app.config.ts
+    └── app.component.ts                  <-- Interactive UI to test live changes
+
+
+
+1. Environment File (src/environments/environment.prod.ts)
+
+Defines the base URL, CMS config endpoint, polling interval, and fallback configuration.
+
+export const environment = {
+  production: true,
+  apiBaseUrl: 'https://example.com',
+  cmsConfigUrl: 'https://example.com',
+  pollingIntervalMs: 5000, // Polls every 5 seconds for demo purposes (use e.g. 60000 in prod)
+  defaultConfig: {
+    defaultVersion: 'v1',
+    routeOverrides: {
+      '/auth': 'v1' // Keeps /auth pinned to v1 by default
+    } as Record<string, string>
+  }
+};
+
+2. Configuration Service with Background Polling (src/app/core/config.service.ts)
+
+Uses provideAppInitializer on boot, then runs an RxJS interval timer in the background to update the signals whenever the CMS changes.
+
+import { Injectable, inject, signal, DestroyRef } from '@angular/core';
+import { HttpBackend, HttpClient } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { firstValueFrom, catchError, of, interval, switchMap } from 'rxjs';
+import { environment } from '../../environments/environment.prod';
+
+export interface CmsApiConfig {
+  defaultVersion: string;
+  routeOverrides?: Record<string, string>; // e.g., { '/auth': 'v1', '/billing': 'v3' }
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class ConfigService {
+  // HttpBackend bypasses interceptors so the CMS request itself isn't modified
+  private http = new HttpClient(inject(HttpBackend));
+  private destroyRef = inject(DestroyRef);
+
+  // Reactive state signals
+  readonly defaultVersion = signal<string>(environment.defaultConfig.defaultVersion);
+  readonly routeOverrides = signal<Record<string, string>>(environment.defaultConfig.routeOverrides);
+  readonly lastSyncedAt = signal<Date | null>(null);
+
+  /**
+   * Called once by provideAppInitializer before the UI renders
+   */
+  async initConfig(): Promise<void> {
+    await this.fetchFromCms();
+    this.startBackgroundPolling();
+  }
+
+  /**
+   * Resolves the proper version for a given endpoint path (e.g., '/users' or '/auth/login')
+   */
+  getVersionForPath(endpointPath: string): string {
+    const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+    const overrides = this.routeOverrides();
+
+    // Check if any override prefix matches the requested endpoint
+    const matchedPrefix = Object.keys(overrides).find((prefix) =>
+      normalizedPath.startsWith(prefix)
+    );
+
+    return matchedPrefix ? overrides[matchedPrefix] : this.defaultVersion();
+  }
+
+  private async fetchFromCms(): Promise<void> {
+    const config = await firstValueFrom(
+      this.http.get<CmsApiConfig>(environment.cmsConfigUrl).pipe(
+        catchError((err) => {
+          console.warn('CMS unreachable, retaining current/default config:', err);
+          return of(null);
+        })
+      )
+    );
+
+    if (config) {
+      if (config.defaultVersion) {
+        this.defaultVersion.set(config.defaultVersion);
+      }
+      if (config.routeOverrides) {
+        this.routeOverrides.set(config.routeOverrides);
+      }
+      this.lastSyncedAt.set(new Date());
+    }
+  }
+
+  private startBackgroundPolling(): void {
+    interval(environment.pollingIntervalMs)
+      .pipe(
+        switchMap(() => this.fetchFromCms()),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe();
+  }
+}
+
+
+3. API Version Interceptor (src/app/core/api-version.interceptor.ts)
+
+Inspects every outgoing request to apiBaseUrl, checks ConfigService for route-specific overrides or the global default version, and rewrites the URL dynamically.
+
+import { HttpInterceptorFn } from '@angular/common/http';
+import { inject } from '@angular/core';
+import { ConfigService } from './config.service';
+import { environment } from '../../environments/environment.prod';
+
+export const apiVersionInterceptor: HttpInterceptorFn = (req, next) => {
+  const configService = inject(ConfigService);
+
+  if (req.url.startsWith(environment.apiBaseUrl)) {
+    const baseUrl = environment.apiBaseUrl.replace(/\/$/, '');
+    const endpointPath = req.url.slice(baseUrl.length).replace(/^\//, '');
+
+    // Resolves either a route-specific override (e.g. 'v1') or the global version (e.g. 'v2')
+    const resolvedVersion = configService.getVersionForPath(`/${endpointPath}`);
+
+    const versionedUrl = `${baseUrl}/${resolvedVersion}/${endpointPath}`;
+    return next(req.clone({ url: versionedUrl }));
+  }
+
+  return next(req);
+};
+
+
+4. Mock CMS & Backend Simulator (src/app/core/mock-backend.interceptor.ts)
+This mock interceptor simulates both your CMS server (holding mutable config state in memory) and your versioned backend API (v1, v2, v3) so you can run and test everything locally without an external server.
+
+import { HttpInterceptorFn, HttpResponse } from '@angular/common/http';
+import { of, delay } from 'rxjs';
+import { CmsApiConfig } from './config.service';
+import { environment } from '../../environments/environment.prod';
+
+// Simulated remote CMS database state
+export const MOCK_CMS_DATABASE: CmsApiConfig = {
+  defaultVersion: 'v1',
+  routeOverrides: {
+    '/auth': 'v1'
+  }
+};
+
+export const mockBackendInterceptor: HttpInterceptorFn = (req, next) => {
+  // 1. Intercept simulated CMS requests (if routed through standard HttpClient)
+  if (req.url === environment.cmsConfigUrl) {
+    return of(new HttpResponse({ status: 200, body: structuredClone(MOCK_CMS_DATABASE) })).pipe(
+      delay(150)
+    );
+  }
+
+  // 2. Intercept versioned API requests (e.g., https://example.com)
+  if (req.url.startsWith(environment.apiBaseUrl)) {
+    return of(
+      new HttpResponse({
+        status: 200,
+        body: {
+          resolvedUrl: req.url,
+          timestamp: new Date().toLocaleTimeString(),
+          message: `Successfully handled by ${req.url}`
+        }
+      })
+    ).pipe(delay(150));
+  }
+
+  return next(req);
+};
+
+(Note: Because ConfigService uses HttpBackend to bypass interceptors in production, update private http = inject(HttpClient); in ConfigService while testing with mockBackendInterceptor so the mock CMS responds to the polling requests.)
+
+
+
+5. Standalone App Configuration (src/app/app.config.ts)
+
+Wires up provideAppInitializer and chains apiVersionInterceptor ahead of mockBackendInterceptor.
+
+
+import { ApplicationConfig, inject, provideAppInitializer } from '@angular/core';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { ConfigService } from './core/config.service';
+import { apiVersionInterceptor } from './core/api-version.interceptor';
+import { mockBackendInterceptor } from './core/mock-backend.interceptor';
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideHttpClient(
+      // Order matters: apiVersionInterceptor rewrites the URL first, then mockBackendInterceptor handles it
+      withInterceptors([apiVersionInterceptor, mockBackendInterceptor])
+    ),
+    provideAppInitializer(() => {
+      const configService = inject(ConfigService);
+      return configService.initConfig();
+    })
+  ]
+};
+
+
+
+6. Interactive Demo Component (src/app/app.component.ts)
+
+Provides a live control panel where you can simulate updating the CMS (switching global versions or adding /auth overrides), wait for background polling to sync automatically, and fire API requests to inspect the rewritten URLs.
+
+import { Component, inject, signal } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { HttpClient } from '@angular/common/http';
+import { ConfigService } from './core/config.service';
+import { MOCK_CMS_DATABASE } from './core/mock-backend.interceptor';
+import { environment } from '../environments/environment.prod';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [CommonModule],
+  template: `
+    <div style="font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 1rem;">
+      <h2>Angular 22 Runtime API Versioning Demo</h2>
+
+      <!-- Active Client Config Status -->
+      <div style="background: #f4f6f8; padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem;">
+        <h3 style="margin-top: 0;">1. Active App Config (Synced via Background Polling)</h3>
+        <p><strong>Global Default Version:</strong> {{ configService.defaultVersion() }}</p>
+        <p><strong>Route Overrides:</strong> {{ configService.routeOverrides() | json }}</p>
+        <p><strong>Last Polled:</strong> {{ configService.lastSyncedAt() | date:'mediumTime' }}</p>
+      </div>
+
+      <!-- Simulated Remote CMS Admin Controls -->
+      <div style="border: 1px solid #ccc; padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem;">
+        <h3 style="margin-top: 0;">2. Simulated Remote CMS Admin Panel</h3>
+        <p style="font-size: 0.9rem; color: #555;">
+          Click below to change the remote CMS values. Your open app tab will pick up the change within 5 seconds without a refresh.
+        </p>
+
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem;">
+          <button (click)="updateCmsGlobalVersion('v1')">Set CMS Global = v1</button>
+          <button (click)="updateCmsGlobalVersion('v2')">Set CMS Global = v2</button>
+          <button (click)="updateCmsGlobalVersion('v3')">Set CMS Global = v3</button>
+        </div>
+
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+          <button (click)="setAuthOverride('v1')">Pin /auth to v1</button>
+          <button (click)="setAuthOverride('v2')">Pin /auth to v2</button>
+          <button (click)="clearOverrides()">Clear All Route Overrides</button>
+        </div>
+        <p style="margin-bottom: 0; font-size: 0.85rem; color: #0066cc;">
+          <em>Pending Remote CMS State: {{ pendingCmsState() }}</em>
+        </p>
+      </div>
+
+      <!-- Test Outgoing API Calls -->
+      <div style="border: 1px solid #ccc; padding: 1rem; border-radius: 8px;">
+        <h3 style="margin-top: 0;">3. Fire API Requests</h3>
+        <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
+          <button (click)="callEndpoint('/users')">GET /users (Uses Global Version)</button>
+          <button (click)="callEndpoint('/auth/login')">POST /auth/login (Checks Overrides)</button>
+        </div>
+
+        <h4>Request Log:</h4>
+        <ul style="background: #1e1e1e; color: #4af626; padding: 1rem 1.5rem; border-radius: 6px; font-family: monospace;">
+          @for (log of requestLogs(); track $index) {
+            <li style="margin-bottom: 0.4rem;">{{ log }}</li>
+          } @empty {
+            <li style="color: #888;">No requests fired yet. Click a button above.</li>
+          }
+        </ul>
+      </div>
+    </div>
+  `
+})
+export class AppComponent {
+  configService = inject(ConfigService);
+  private http = inject(HttpClient);
+
+  requestLogs = signal<string[]>([]);
+  pendingCmsState = signal<string>(JSON.stringify(MOCK_CMS_DATABASE));
+
+  // Mutates the simulated remote CMS database
+  updateCmsGlobalVersion(version: string) {
+    MOCK_CMS_DATABASE.defaultVersion = version;
+    this.pendingCmsState.set(JSON.stringify(MOCK_CMS_DATABASE));
+  }
+
+  setAuthOverride(version: string) {
+    MOCK_CMS_DATABASE.routeOverrides = { ...MOCK_CMS_DATABASE.routeOverrides, '/auth': version };
+    this.pendingCmsState.set(JSON.stringify(MOCK_CMS_DATABASE));
+  }
+
+  clearOverrides() {
+    MOCK_CMS_DATABASE.routeOverrides = {};
+    this.pendingCmsState.set(JSON.stringify(MOCK_CMS_DATABASE));
+  }
+
+  // Fires a clean, unversioned API request; the interceptor injects the version
+  callEndpoint(path: string) {
+    const rawUrl = `${environment.apiBaseUrl}${path}`;
+    this.http.get<{ resolvedUrl: string; timestamp: string }>(rawUrl).subscribe((res) => {
+      this.requestLogs.update((logs) => [
+        `[${res.timestamp}] App called "${path}" → Interceptor sent: ${res.resolvedUrl}`,
+        ...logs
+      ]);
+    });
+  }
+}
+
+
+To pause polling when the user leaves the browser tab and resume immediately when they return, use the browser's Page Visibility API (document.visibilityState) combined with RxJS's fromEvent and switchMap.
+Updated ConfigService (src/app/core/config.service.ts)
+import { Injectable, inject, signal, DestroyRef, PLATFORM_ID } from '@angular/core';
+import { isPlatformBrowser } from '@angular/common';
+import { HttpBackend, HttpClient } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import {
+  firstValueFrom,
+  catchError,
+  of,
+  interval,
+  switchMap,
+  fromEvent,
+  startWith,
+  map,
+  distinctUntilChanged,
+  EMPTY,
+  timer
+} from 'rxjs';
+import { environment } from '../../environments/environment.prod';
+
+export interface CmsApiConfig {
+  defaultVersion: string;
+  routeOverrides?: Record<string, string>;
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class ConfigService {
+  // Use inject(HttpClient) if testing with the mockBackendInterceptor;
+  // use new HttpClient(inject(HttpBackend)) in production to bypass interceptors.
+  private http = inject(HttpClient);
+  private destroyRef = inject(DestroyRef);
+  private isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
+
+  // Reactive state signals
+  readonly defaultVersion = signal<string>(environment.defaultConfig.defaultVersion);
+  readonly routeOverrides = signal<Record<string, string>>(environment.defaultConfig.routeOverrides);
+  readonly lastSyncedAt = signal<Date | null>(null);
+  readonly isPollingActive = signal<boolean>(false);
+
+  async initConfig(): Promise<void> {
+    await this.fetchFromCms();
+
+    // Only start polling in the browser (prevents SSR memory leaks)
+    if (this.isBrowser) {
+      this.startVisibilityAwarePolling();
+    }
+  }
+
+  getVersionForPath(endpointPath: string): string {
+    const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+    const overrides = this.routeOverrides();
+
+    const matchedPrefix = Object.keys(overrides).find((prefix) =>
+      normalizedPath.startsWith(prefix)
+    );
+
+    return matchedPrefix ? overrides[matchedPrefix] : this.defaultVersion();
+  }
+
+  private async fetchFromCms(): Promise<void> {
+    const config = await firstValueFrom(
+      this.http.get<CmsApiConfig>(environment.cmsConfigUrl).pipe(
+        catchError((err) => {
+          console.warn('CMS unreachable, retaining current/default config:', err);
+          return of(null);
+        })
+      )
+    );
+
+    if (config) {
+      if (config.defaultVersion) {
+        this.defaultVersion.set(config.defaultVersion);
+      }
+      if (config.routeOverrides) {
+        this.routeOverrides.set(config.routeOverrides);
+      }
+      this.lastSyncedAt.set(new Date());
+    }
+  }
+
+  /**
+   * Pauses polling when the tab is hidden and resumes immediately upon return
+   */
+  private startVisibilityAwarePolling(): void {
+    fromEvent(document, 'visibilitychange')
+      .pipe(
+        startWith(null), // Trigger immediately on startup
+        map(() => document.visibilityState === 'visible'),
+        distinctUntilChanged(),
+        switchMap((isVisible) => {
+          this.isPollingActive.set(isVisible);
+
+          if (!isVisible) {
+            // Tab is hidden: cancel active timer and emit nothing
+            return EMPTY;
+          }
+
+          // Tab became visible: wait 1 interval (since initConfig just ran) or fetch immediately on return
+          return timer(environment.pollingIntervalMs, environment.pollingIntervalMs).pipe(
+            switchMap(() => this.fetchFromCms())
+          );
+        }),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe();
+  }
+}
+
+To achieve an instant boot for repeat visitors (a stale-while-revalidate pattern), initConfig() checks localStorage first. If cached config exists, it loads immediately without blocking startup, while fetching fresh CMS data silently in the background. First-time visitors without a cache still wait for the initial CMS call so they never fire requests against a stale fallback.
+Updated ConfigService (src/app/core/config.service.ts)
+
+import { Injectable, inject, signal, DestroyRef, PLATFORM_ID } from '@angular/core';
+import { isPlatformBrowser } from '@angular/common';
+import { HttpBackend, HttpClient } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import {
+  firstValueFrom,
+  catchError,
+  of,
+  switchMap,
+  fromEvent,
+  startWith,
+  map,
+  distinctUntilChanged,
+  EMPTY,
+  timer
+} from 'rxjs';
+import { environment } from '../../environments/environment.prod';
+
+export interface CmsApiConfig {
+  defaultVersion: string;
+  routeOverrides?: Record<string, string>;
+}
+
+const STORAGE_KEY = 'app_cms_api_config_v1';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class ConfigService {
+  // Use inject(HttpClient) if testing with mockBackendInterceptor;
+  // use new HttpClient(inject(HttpBackend)) in production to bypass interceptors.
+  private http = inject(HttpClient);
+  private destroyRef = inject(DestroyRef);
+  private isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
+
+  // Reactive state signals
+  readonly defaultVersion = signal<string>(environment.defaultConfig.defaultVersion);
+  readonly routeOverrides = signal<Record<string, string>>(environment.defaultConfig.routeOverrides);
+  readonly lastSyncedAt = signal<Date | null>(null);
+  readonly isPollingActive = signal<boolean>(false);
+  readonly configSource = signal<'default' | 'cache' | 'network'>('default');
+
+  /**
+   * Stale-While-Revalidate boot:
+   * - Repeat visitors: Hydrates from localStorage immediately (0ms delay) and updates in background.
+   * - First-time visitors: Awaits initial CMS response before rendering UI.
+   */
+  async initConfig(): Promise<void> {
+    const hasCachedConfig = this.loadFromCache();
+
+    if (hasCachedConfig) {
+      // Boot immediately; fetch fresh config silently in the background
+      void this.fetchFromCms();
+    } else {
+      // No cache exists yet: block startup until initial CMS config resolves
+      await this.fetchFromCms();
+    }
+
+    if (this.isBrowser) {
+      this.startVisibilityAwarePolling();
+    }
+  }
+
+  getVersionForPath(endpointPath: string): string {
+    const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+    const overrides = this.routeOverrides();
+
+    const matchedPrefix = Object.keys(overrides).find((prefix) =>
+      normalizedPath.startsWith(prefix)
+    );
+
+    return matchedPrefix ? overrides[matchedPrefix] : this.defaultVersion();
+  }
+
+  private loadFromCache(): boolean {
+    if (!this.isBrowser) return false;
+
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return false;
+
+      const parsed = JSON.parse(raw) as CmsApiConfig;
+      if (parsed?.defaultVersion) {
+        this.applyConfig(parsed, 'cache');
+        return true;
+      }
+    } catch (err) {
+      console.warn('Failed to parse cached CMS config, clearing corrupted entry:', err);
+      localStorage.removeItem(STORAGE_KEY);
+    }
+
+    return false;
+  }
+
+  private saveToCache(config: CmsApiConfig): void {
+    if (!this.isBrowser) return;
+
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    } catch (err) {
+      console.warn('Failed to write CMS config to localStorage:', err);
+    }
+  }
+
+  private applyConfig(config: CmsApiConfig, source: 'cache' | 'network'): void {
+    if (config.defaultVersion) {
+      this.defaultVersion.set(config.defaultVersion);
+    }
+    if (config.routeOverrides) {
+      this.routeOverrides.set(config.routeOverrides);
+    }
+    this.configSource.set(source);
+
+    if (source === 'network') {
+      this.lastSyncedAt.set(new Date());
+    }
+  }
+
+  private async fetchFromCms(): Promise<void> {
+    const config = await firstValueFrom(
+      this.http.get<CmsApiConfig>(environment.cmsConfigUrl).pipe(
+        catchError((err) => {
+          console.warn('CMS unreachable, retaining cached/default config:', err);
+          return of(null);
+        })
+      )
+    );
+
+    if (config) {
+      this.applyConfig(config, 'network');
+      this.saveToCache(config);
+    }
+  }
+
+  private startVisibilityAwarePolling(): void {
+    fromEvent(document, 'visibilitychange')
+      .pipe(
+        startWith(null),
+        map(() => document.visibilityState === 'visible'),
+        distinctUntilChanged(),
+        switchMap((isVisible) => {
+          this.isPollingActive.set(isVisible);
+
+          if (!isVisible) {
+            return EMPTY;
+          }
+
+          return timer(environment.pollingIntervalMs, environment.pollingIntervalMs).pipe(
+            switchMap(() => this.fetchFromCms())
+          );
+        }),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe();
+  }
+}
+
+
+
+
+Key Enhancements
+
+• Zero-Latency Repeat Boots: When loadFromCache() finds valid JSON in localStorage, initConfig() resolves on the very first tick—eliminating network spinner delays on subsequent visits.
+• Safe First-Visit Fallback: First-time visitors with an empty localStorage still await this.fetchFromCms() so the app never sends unversioned or v1 requests if the CMS has already moved to v2.
+• Resilient Storage Handling: Wrapped in try/catch blocks so private browsing modes (Safari incognito) or corrupted JSON entries gracefully fall back without crashing app initialization.
+• Source Tracking (configSource signal): Lets you display whether the active settings came from 'default', 'cache', or 'network' in your UI or logs.
+Your runtime API versioning architecture now includes CMS initialization, URL interception, route overrides, visibility-aware polling, and local caching. Would you like to add automated unit tests (Jasmine/Karma or Jest) for ConfigService and apiVersionInterceptor, or cache expiration (TTL) so stale cached versions expire after a set number of hours?
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
